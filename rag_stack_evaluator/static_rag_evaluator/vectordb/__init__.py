@@ -41,6 +41,11 @@ SUPPORT_VECTORDB = {
 }
 
 
+def ivf_uses_fastscan(index_type, nbits) -> bool:
+	"""The calibrated 4-bit PQ kernel is non-residual FAISS FastScan."""
+	return index_type == "pq" and nbits in (4, "4")
+
+
 def get_support_vectordb(vectordb_name: str):
 	return dynamically_find_function(vectordb_name, SUPPORT_VECTORDB)
 

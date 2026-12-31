@@ -58,7 +58,7 @@ from rag_stack_evaluator.static_rag_evaluator.utils.util import (
 	get_event_loop,
 	to_list,
 )
-from rag_stack_evaluator.static_rag_evaluator.vectordb import load_vectordb
+from rag_stack_evaluator.static_rag_evaluator.vectordb import ivf_uses_fastscan, load_vectordb
 
 logger = logging.getLogger("RAG-Stack")
 
@@ -1004,6 +1004,9 @@ class StaticRAGEvaluatorQualityOnly(BaseEvaluator):
 			if meta is None:
 				return False
 			if suffix == "ivf":
+				if ivf_uses_fastscan(vdb_cfg.get("index_type", "pq"), vdb_cfg.get("nbits")):
+					if meta.get("index_class") != "IndexIVFPQFastScan" or meta.get("by_residual") is not False:
+						return False
 				if str(meta.get("index_type")) != str(
 					vdb_cfg.get("index_type", "pq")
 				):
@@ -1133,6 +1136,11 @@ class StaticRAGEvaluatorQualityOnly(BaseEvaluator):
 					if k not in cls._VECTORDB_META_KEYS
 					and isinstance(v, (int, float, str, bool))
 				)
+				# Keep legacy residual PQ4 files intact in their own directory.
+				if db_type == "faissivf" and ivf_uses_fastscan(
+					vdb.get("index_type", "pq"), vdb.get("nbits")
+				):
+					param_parts.append("fastscan")
 				# chunk_hash segment always present so chunk-keyed indexes stay
 				# separate; the param-signature subdir keys distinct builds.
 				base = os.path.join(root, chunk_hash)

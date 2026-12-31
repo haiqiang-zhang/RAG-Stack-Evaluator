@@ -450,7 +450,7 @@ def test_ivf_read_only_mmap_matches_writable_load(
     rng = np.random.default_rng(11)
     vectors = rng.normal(size=(2048, 16)).astype("float32")
     queries = rng.normal(size=(16, 16)).astype("float32")
-    factory = "IVF8,Flat" if index_type == "flat" else "IVF8,PQ4x4"
+    factory = "IVF8,Flat" if index_type == "flat" else "IVF8,PQ4x4fs"
     index = faiss.index_factory(16, factory, faiss.METRIC_L2)
     index.train(vectors)
     index.make_direct_map()
@@ -675,3 +675,26 @@ def test_cached_ingest_check_reuses_validated_metadata(monkeypatch, tmp_path):
     assert len(calls) == 1
     assert calls[0][2] == 123
     assert calls[0][3] is True
+
+
+@pytest.mark.parametrize("factory", ["IVF8,PQ4x4", "IVF8,PQ4x4fsr"])
+def test_reject_same_size_incompatible_pq4_cache(tmp_path, factory):
+    from rag_stack_evaluator.static_rag_evaluator.static_rag_evaluator import (
+        StaticRAGEvaluatorQualityOnly as evaluator,
+    )
+
+    vectors = np.random.default_rng(11).normal(size=(640, 16)).astype("float32")
+    index = faiss.index_factory(16, factory)
+    index.train(vectors)
+    index.add(vectors)
+    writable = _ivf_store(tmp_path, "pq", read_only=False)
+    atomic_save_faiss_pair(
+        index, writable._index_path(), writable._meta_path(),
+        _metadata(len(vectors), is_trained=True, index_type="pq", nlist=8, nprobe=4),
+    )
+    cfg = dict(db_type="faiss_ivf", collection_name="test", path=str(tmp_path),
+               index_type="pq", nlist=8, nbits=4, M=4)
+    assert not evaluator._cached_faiss_vectordb_ready(cfg, len(vectors))
+    assert not writable._load_if_exists()
+    with pytest.raises(RuntimeError, match="read-only FAISS IVF cache"):
+        _ivf_store(tmp_path, "pq", read_only=True)._load_if_exists()

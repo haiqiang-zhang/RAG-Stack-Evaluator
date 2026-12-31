@@ -1,8 +1,8 @@
 """Faiss IVF vector store (unified IVF-PQ + IVF-Flat).
 
 ``index_type`` selects the FAISS index built:
-  - ``"pq"``   → IndexIVFPQ  (factory ``IVF{nlist},PQ{M}x{nbits}``):
-                 Inverted File Index + Product Quantization (compressed codes).
+  - ``"pq"``   → IndexIVFPQFastScan for 4-bit PQ (``PQ{M}x4fs``, non-residual),
+                 IndexIVFPQ otherwise (``PQ{M}x{nbits}``).
   - ``"flat"`` → IndexIVFFlat (factory ``IVF{nlist},Flat``):
                  full uncompressed vectors, exact distances at query time.
 
@@ -13,6 +13,7 @@ the index factory string and the on-disk shape check differ.
 import os
 import json
 import logging
+import re
 import threading
 from typing import Dict, List, Tuple, Union
 
@@ -25,6 +26,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 _DEFAULT_FAISS_OMP_THREADS = max(1, int(os.environ.get("OMP_NUM_THREADS", "1")))
 faiss.omp_set_num_threads(_DEFAULT_FAISS_OMP_THREADS)
 
+from rag_stack_evaluator.static_rag_evaluator.vectordb import ivf_uses_fastscan
 from rag_stack_evaluator.static_rag_evaluator.vectordb.base import BaseVectorStore
 from rag_stack_evaluator.static_rag_evaluator.vectordb._faiss_threads import faiss_build_threads
 from rag_stack_evaluator.static_rag_evaluator.vectordb._faiss_cache import (
@@ -66,6 +68,13 @@ class FaissIVF(BaseVectorStore):
         read_only: bool = False,
         **kwargs,
     ):
+        if index_type == "pq":
+            # Reject ambiguous widths before choosing a kernel or cache identity.
+            if not re.fullmatch(r"[1-9][0-9]*", str(nbits)):
+                raise ValueError(f"Expected a positive integer PQ nbits, got {nbits!r}")
+            nbits = int(nbits)
+        if ivf_uses_fastscan(index_type, nbits) and kwargs.get("by_residual"):
+            raise ValueError("4-bit IVF-PQ uses non-residual FastScan; set by_residual=False")
         super().__init__(embedding_model, similarity_metric, embedding_batch, embedding_dim)
         assert index_type in ("pq", "flat"), \
             f"index_type must be 'pq' or 'flat', got {index_type!r}"
@@ -113,7 +122,8 @@ class FaissIVF(BaseVectorStore):
     def _factory_string(self) -> str:
         if self.index_type == "flat":
             return f"IVF{self.nlist},Flat"
-        return f"IVF{self.nlist},PQ{self.M}x{self.nbits}"
+        suffix = "fs" if ivf_uses_fastscan(self.index_type, self.nbits) else ""
+        return f"IVF{self.nlist},PQ{self.M}x{self.nbits}{suffix}"
 
     def _build_index(self):
         """Create the FAISS IVF index using index_factory.
@@ -127,7 +137,10 @@ class FaissIVF(BaseVectorStore):
         invalid evaluation.
         """
         metric = self._get_metric()
-        self.index = faiss.index_factory(self.d, self._factory_string(), metric)
+        factory = self._factory_string()
+        self.index = faiss.index_factory(self.d, factory, metric)
+        logger.info("Built FAISS %s as %s (by_residual=%s)", factory,
+                    type(self.index).__name__, getattr(self.index, "by_residual", None))
         self.index.nprobe = self.nprobe
 
     def _normalize(self, vectors: np.ndarray) -> np.ndarray:
@@ -168,6 +181,10 @@ class FaissIVF(BaseVectorStore):
             "next_idx": self._next_idx,
             "is_trained": self._is_trained,
             "index_type": self.index_type,
+            "factory": self._factory_string(),
+            "index_class": type(self.index).__name__,
+            "by_residual": getattr(self.index, "by_residual", None),
+            "faiss_version": faiss.__version__,
             "nlist": self.nlist,
             "nprobe": self.nprobe,
         }
@@ -176,19 +193,34 @@ class FaissIVF(BaseVectorStore):
         )
 
     def _on_disk_shape(self, index) -> tuple:
-        """Shape tuple used to validate a cached index against the config.
-
-        Flat has no PQ sub-quantizers, so its shape is (d, nlist); PQ adds
-        (M, nbits).
-        """
-        if self.index_type == "flat":
-            return (index.d, index.nlist)
-        return (index.d, index.nlist, index.pq.M, index.pq.nbits)
+        """PQ4, FastScan and residual FastScan have identical dimensions."""
+        shape = (index.d, index.nlist, type(index).__name__)
+        if self.index_type == "flat" or not hasattr(index, "pq"):
+            return shape
+        shape += (index.pq.M, index.pq.nbits)
+        if ivf_uses_fastscan(self.index_type, self.nbits):
+            shape += (index.by_residual,)
+        return shape
 
     def _expected_shape(self) -> tuple:
         if self.index_type == "flat":
-            return (self.d, self.nlist)
-        return (self.d, self.nlist, self.M, self.nbits)
+            return (self.d, self.nlist, "IndexIVFFlat")
+        if ivf_uses_fastscan(self.index_type, self.nbits):
+            return (self.d, self.nlist, "IndexIVFPQFastScan", self.M, self.nbits, False)
+        return (self.d, self.nlist, "IndexIVFPQ", self.M, self.nbits)
+
+    def _validate_loaded_index(self, index, _meta):
+        actual = self._on_disk_shape(index)
+        expected = self._expected_shape()
+        if actual != expected:
+            raise ValueError(
+                f"Stale FAISS index {self._index_path()}: on-disk shape "
+                f"{actual} != configured {expected}"
+            )
+        # FAISS 1.14.1 restores pq but leaves its non-owning alias null
+        # when reading IwPf. reconstruct() dereferences it in sa_decode.
+        if isinstance(index, faiss.IndexIVFPQFastScan) and index.fine_quantizer is None:
+            index.fine_quantizer = index.pq
 
     def _load_if_exists(self) -> bool:
         """Load index and metadata from disk if available.
@@ -201,22 +233,13 @@ class FaissIVF(BaseVectorStore):
         meta_file = self._meta_path()
         if self._read_only:
             try:
-                def _validate(index, _meta):
-                    actual = self._on_disk_shape(index)
-                    expected = self._expected_shape()
-                    if actual != expected:
-                        raise ValueError(
-                            f"Stale FAISS index {index_file}: on-disk shape "
-                            f"{actual} != configured {expected}"
-                        )
-
                 entry = load_read_only_faiss_pair(
                     index_file,
                     meta_file,
                     reader=lambda source: faiss.read_index(
                         stage_faiss_read_file(source), faiss.IO_FLAG_MMAP,
                     ),
-                    validator=_validate,
+                    validator=self._validate_loaded_index,
                 )
                 if entry is None:
                     return False
@@ -244,17 +267,7 @@ class FaissIVF(BaseVectorStore):
             return False
         try:
             index = faiss.read_index(index_file, 0)
-            actual = self._on_disk_shape(index)
-            expected = self._expected_shape()
-            if actual != expected:
-                message = (
-                    f"Stale FAISS index {index_file}: on-disk shape "
-                    f"{actual} != configured {expected}"
-                )
-                if self._read_only:
-                    raise ValueError(message)
-                logger.warning("Discarding %s", message)
-                return False
+            self._validate_loaded_index(index, meta)
             id_to_idx = meta["id_to_idx"]
             idx_to_id = {int(k): v for k, v in meta["idx_to_id"].items()}
             next_idx = int(meta["next_idx"])
